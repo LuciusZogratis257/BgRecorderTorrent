@@ -18,8 +18,15 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.format.Formatter
 import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.SessionManager
+import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
@@ -40,19 +47,30 @@ class TorrentService : Service() {
         const val EXTRA_TORRENT_FILE_PATH = "extra_torrent_file_path"
         private const val CHANNEL_ID = "TorrentChannel"
         private const val NOTIF_ID = 10
+        private const val TIMEOUT_MAGNET_SEGUNDOS = 30
     }
 
     private lateinit var session: SessionManager
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
+    // Registro propio de torrents activos: infohash (texto) -> handle y nombre visible
+    private val handlesActivos = ConcurrentHashMap<String, TorrentHandle>()
     private val nombresPorHash = ConcurrentHashMap<String, String>()
     private var ultimaActualizacion = 0L
 
     private val listener = object : AlertListener {
-        override fun types(): IntArray? = null
+        override fun types(): IntArray? = null // escuchar todas las alertas
 
         override fun alert(a: Alert<*>) {
+            // Registra cualquier torrent del que recibamos una alerta propia
+            if (a is TorrentAlert<*>) {
+                val h = a.handle()
+                val hash = h.infoHash().toString()
+                handlesActivos.putIfAbsent(hash, h)
+            }
+
             when (a.type()) {
                 AlertType.TORRENT_FINISHED -> {
                     val h = (a as TorrentFinishedAlert).handle()
@@ -60,9 +78,7 @@ class TorrentService : Service() {
                 }
                 AlertType.TORRENT_ERROR -> {
                     val ta = a as TorrentErrorAlert
-                    actualizarNotificacion(
-                        "Error en torrent: ${ta.error().message()}"
-                    )
+                    actualizarNotificacion("Error en torrent: ${ta.error().message}")
                 }
                 AlertType.STATE_UPDATE, AlertType.BLOCK_FINISHED -> {
                     val ahora = SystemClock.elapsedRealtime()
@@ -85,13 +101,14 @@ class TorrentService : Service() {
 
         session = SessionManager()
         session.addListener(listener)
+
         val settings = SettingsPack().apply {
-            downloadRateLimit(0)
+            downloadRateLimit(0) // sin límite; cambia a bytes/seg si quieres topar
             uploadRateLimit(256 * 1024)
             activeDownloads(4)
             activeSeeds(4)
         }
-        session.start(settings)
+        session.start(SessionParams(settings))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -115,31 +132,49 @@ class TorrentService : Service() {
         val magnet = intent.getStringExtra(EXTRA_MAGNET)?.trim()
         val rutaTorrent = intent.getStringExtra(EXTRA_TORRENT_FILE_PATH)?.trim()
 
-        try {
-            when {
-                !magnet.isNullOrBlank() -> {
-                    require(magnet.startsWith("magnet:?")) { "No es un enlace magnet válido" }
-                    session.download(magnet, dirDescarga)
+        scope.launch {
+            try {
+                when {
+                    !magnet.isNullOrBlank() -> agregarMagnet(magnet, dirDescarga)
+                    !rutaTorrent.isNullOrBlank() -> agregarArchivo(rutaTorrent, dirDescarga)
+                    else -> throw IllegalArgumentException("Falta el magnet o el archivo .torrent")
                 }
-                !rutaTorrent.isNullOrBlank() -> {
-                    val ti = TorrentInfo(File(rutaTorrent))
-                    nombresPorHash[ti.infoHash().toString()] = ti.name()
-                    session.download(ti, dirDescarga)
-                }
-                else -> throw IllegalArgumentException("Falta el magnet o el archivo .torrent")
+            } catch (e: Exception) {
+                avisoFinal("Error: ${e.message ?: e.javaClass.simpleName}")
+                if (handlesActivos.isEmpty()) stopSelf()
             }
-        } catch (e: Exception) {
-            avisoFinal("Error: ${e.message ?: e.javaClass.simpleName}")
-            if (session.torrents().isEmpty()) stopSelf()
         }
 
         return START_STICKY
     }
 
-    private fun dirTorrents(): File = File(getExternalFilesDir(null), "torrents_tmp")
+    // ---------- Agregar torrents ----------
+
+    private fun agregarMagnet(magnet: String, dirDescarga: File) {
+        require(magnet.startsWith("magnet:?")) { "No es un enlace magnet válido" }
+        actualizarNotificacion("Resolviendo magnet...")
+
+        val datos = session.fetchMagnet(magnet, TIMEOUT_MAGNET_SEGUNDOS)
+            ?: throw IllegalStateException("No se pudo resolver el magnet (sin peers o expiró el tiempo de espera)")
+
+        val ti = TorrentInfo(datos)
+        nombresPorHash[ti.infoHash().toString()] = ti.name
+        session.download(ti, dirDescarga)
+    }
+
+    private fun agregarArchivo(rutaTorrent: String, dirDescarga: File) {
+        val ti = TorrentInfo(File(rutaTorrent))
+        nombresPorHash[ti.infoHash().toString()] = ti.name
+        session.download(ti, dirDescarga)
+    }
+
+    private fun dirTorrents(): File =
+        File(getExternalFilesDir(null), "torrents_tmp")
+
+    // ---------- Progreso y finalización ----------
 
     private fun actualizarProgreso() {
-        val torrents = session.torrents()
+        val torrents = handlesActivos.values
         if (torrents.isEmpty()) return
 
         val activo = torrents.firstOrNull { !it.status().isFinished }
@@ -150,18 +185,22 @@ class TorrentService : Service() {
         val s = activo.status()
         val pct = (s.progress() * 100).toInt()
         val bajada = Formatter.formatShortFileSize(this, s.downloadRate().toLong()) + "/s"
-        val restantes = torrents.size - torrents.count { it.status().isFinished }
+        val restantes = torrents.count { !it.status().isFinished }
         actualizarNotificacion("$pct% · $bajada · $restantes pendiente(s)")
     }
 
     private fun onTorrentTerminado(h: TorrentHandle) {
-        val nombre = nombresPorHash[h.infoHash().toString()] ?: h.name().ifBlank { "torrent" }
+        val hash = h.infoHash().toString()
+        val nombre = nombresPorHash[hash] ?: h.name.ifBlank { "torrent" }
         copiarAPublico(h)
         avisoFinal("Completado: $nombre")
-        session.remove(h)
-        if (session.torrents().isEmpty()) stopSelf()
+        session.remove(h) // ya no hace falta seguir compartiéndolo; quita esta línea si quieres seguir sembrando
+        handlesActivos.remove(hash)
+        nombresPorHash.remove(hash)
+        if (handlesActivos.isEmpty()) stopSelf()
     }
 
+    // Copia los archivos ya completos del torrent a Descargas/BgRecorderTorrent (visible fuera de la app)
     private fun copiarAPublico(h: TorrentHandle) {
         val ti = h.torrentFile() ?: return
         val base = dirTorrents()
@@ -178,12 +217,18 @@ class TorrentService : Service() {
                             put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/BgRecorderTorrent")
                         }
                     }
-                    val uri: Uri? = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    val uri: Uri? = contentResolver.insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                    )
                     uri?.let { contentResolver.openOutputStream(it)?.use { out -> input.copyTo(out) } }
                 }
-            } catch (e: Exception) {}
+            } catch (e: Exception) {
+                // No interrumpir el resto de archivos por un fallo en uno
+            }
         }
     }
+
+    // ---------- Notificaciones y locks ----------
 
     private fun actualizarNotificacion(texto: String) {
         getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notificacion(texto))
@@ -235,6 +280,7 @@ class TorrentService : Service() {
     override fun onDestroy() {
         session.removeListener(listener)
         session.stop()
+        scope.cancel()
         liberarLocks()
         super.onDestroy()
     }
