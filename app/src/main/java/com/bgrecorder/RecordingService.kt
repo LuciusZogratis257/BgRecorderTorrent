@@ -129,7 +129,7 @@ class RecordingService : Service() {
         }
     }
 
-    // ---------- Paso 2: grabar con FFmpeg ----------
+    // ---------- Paso 2: grabar con FFmpeg a .ts (resistente a cortes) ----------
 
     private fun launchFfmpeg(inputs: List<String>, referer: String?, ua: String) {
         showText("Grabando...")
@@ -137,7 +137,7 @@ class RecordingService : Service() {
         val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
         dir.mkdirs()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val out = File(dir, "rec_$stamp.mp4")
+        val out = File(dir, "rec_$stamp.ts")
         outputFile = out
 
         val args = mutableListOf("-y")
@@ -157,10 +157,7 @@ class RecordingService : Service() {
         }
         args += listOf(
             "-c", "copy",
-            // Corrige el audio AAC (ADTS) del stream para que MP4 lo acepte
-            "-bsf:a", "aac_adtstoasc",
-            // MP4 fragmentado: si matan la app, el archivo sigue siendo reproducible
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mpegts",
             out.absolutePath
         )
 
@@ -178,7 +175,7 @@ class RecordingService : Service() {
         stoppedByUser = true
         val s = session
         if (s != null) {
-            FFmpegKit.cancel(s.sessionId) // cierre limpio; onFinished hace el resto
+            FFmpegKit.cancel(s.sessionId) // onFinished hace el resto
         } else if (!busy) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -192,21 +189,60 @@ class RecordingService : Service() {
 
         if (!ok) {
             val tail = (s.allLogsAsString ?: "").takeLast(3000)
-            CrashLogger.write(this, "FFmpeg falló (rc=$rc):\n$tail")
-        }
-
-        val f = outputFile
-        var saved = false
-        if (f != null && f.exists() && f.length() > 0) {
-            saved = exportToMovies(f)
+            CrashLogger.write(this, "FFmpeg terminó con error (rc=$rc):\n$tail")
         }
         session = null
+
+        val ts = outputFile
+        // La conversión se hace en otro hilo para no bloquear el callback
+        Thread { postProcess(ts, ok) }.start()
+    }
+
+    // ---------- Paso 3: convertir .ts a MP4 normal y guardarlo en la galería ----------
+
+    private fun postProcess(ts: File?, ok: Boolean) {
+        if (ts == null || !ts.exists() || ts.length() == 0L) {
+            finish(
+                if (ok) "Grabación detenida (no se guardaron datos)"
+                else "La grabación terminó con error (ver registro en la app)"
+            )
+            return
+        }
+
+        showText("Convirtiendo a MP4...")
+        val mp4 = File(ts.parentFile, ts.nameWithoutExtension + ".mp4")
+        val res = FFmpegKit.executeWithArguments(
+            arrayOf(
+                "-y",
+                "-i", ts.absolutePath,
+                "-c", "copy",
+                "-bsf:a", "aac_adtstoasc",
+                "-movflags", "+faststart",
+                mp4.absolutePath
+            )
+        )
+        val remuxOk = ReturnCode.isSuccess(res.returnCode) && mp4.exists() && mp4.length() > 0
+
+        val saved: Boolean
+        val formato: String
+        if (remuxOk) {
+            ts.delete()
+            saved = exportToMovies(mp4, "video/mp4")
+            formato = "MP4"
+        } else {
+            CrashLogger.write(
+                this,
+                "Falló la conversión a MP4 (guardo el .ts):\n" +
+                    (res.allLogsAsString ?: "").takeLast(2000)
+            )
+            mp4.delete()
+            saved = exportToMovies(ts, "video/MP2T")
+            formato = "TS (ábrelo con VLC)"
+        }
+
         finish(
-            when {
-                ok && saved -> "Grabación guardada en Películas/BgRecorder"
-                ok -> "Grabación detenida"
-                else -> "La grabación terminó con error (ver registro en la app)"
-            }
+            if (saved) "Grabación guardada en Películas/BgRecorder ($formato)"
+            else "No se pudo guardar la grabación (ver registro en la app)"
         )
     }
 
@@ -225,13 +261,13 @@ class RecordingService : Service() {
         stopSelf()
     }
 
-    /** Copia el MP4 a Películas/BgRecorder para verlo desde la galería. */
-    private fun exportToMovies(src: File): Boolean {
+    /** Copia el archivo a Películas/BgRecorder para verlo desde la galería. */
+    private fun exportToMovies(src: File, mime: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return try {
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, src.name)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, mime)
                 put(
                     MediaStore.Video.Media.RELATIVE_PATH,
                     Environment.DIRECTORY_MOVIES + "/BgRecorder"
