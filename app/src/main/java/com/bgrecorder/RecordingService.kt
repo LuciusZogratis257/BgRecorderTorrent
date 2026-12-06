@@ -57,33 +57,27 @@ class RecordingService : Service() {
             return START_NOT_STICKY
         }
 
-        // 1) Iniciar el servicio en primer plano
         val tipos = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         ServiceCompat.startForeground(this, NOTIF_ID, crearNotificacion(), tipos)
 
-        // 2) Obtener la proyección y empezar a grabar de verdad
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(resultCode, data)
-        
+
         projection?.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() { stopSelf() }
         }, Handler(Looper.getMainLooper()))
 
-        // 3) AQUÍ EMPIEZA LA MAGIA DE LA GRABACIÓN
         iniciarGrabacionReal()
-
         return START_NOT_STICKY
     }
 
     private fun iniciarGrabacionReal() {
         val projection = projection ?: return
 
-        // Crear el archivo donde se guardará el video
         val nombreArchivo = "Grabacion_${System.currentTimeMillis()}.mp4"
         archivoGrabacion = File(getExternalFilesDir(null), nombreArchivo)
 
-        // Configurar MediaRecorder
         mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(this)
         } else {
@@ -96,34 +90,44 @@ class RecordingService : Service() {
             setOutputFile(archivoGrabacion!!.absolutePath)
             setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            
-            // Obtener resolución de la pantalla
+
             val metrics = DisplayMetrics()
             val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            var ancho = 0
+            var alto = 0
+            var densidad = 0
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bounds = wm.currentWindowMetrics.bounds
-                setVideoSize(bounds.width(), bounds.height())
+                ancho = bounds.width()
+                alto = bounds.height()
+                densidad = resources.displayMetrics.densityDpi
             } else {
                 @Suppress("DEPRECATION")
                 wm.defaultDisplay.getMetrics(metrics)
-                setVideoSize(metrics.widthPixels, metrics.heightPixels)
+                ancho = metrics.widthPixels
+                alto = metrics.heightPixels
+                densidad = metrics.densityDpi
             }
-            
+
+            setVideoSize(ancho, alto)
             setVideoFrameRate(30)
-            setVideoEncodingBitRate(5 * 1024 * 1024) // 5 Mbps para buena calidad
+            setVideoEncodingBitRate(5 * 1024 * 1024)
             prepare()
         }
 
-        // Crear la pantalla virtual y enlazarla al grabador
+        // --- CORRECCIÓN AQUÍ: se pasan los parámetros de ancho, alto y densidad ---
         virtualDisplay = projection.createVirtualDisplay(
             "GrabacionPantalla",
-            mediaRecorder!!.surface,
+            mediaRecorder!!.surface, // El surface del recorder
+            ancho,
+            alto,
+            densidad,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             null,
             null
         )
 
-        // ¡Arrancar!
         mediaRecorder?.start()
     }
 
@@ -141,7 +145,6 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
-        // Detener grabación al cerrar el servicio
         mediaRecorder?.stop()
         mediaRecorder?.release()
         mediaRecorder = null
