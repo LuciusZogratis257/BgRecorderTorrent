@@ -158,13 +158,13 @@ class TorrentService : Service() {
             ?: throw IllegalStateException("No se pudo resolver el magnet (sin peers o expiró el tiempo de espera)")
 
         val ti = TorrentInfo(datos)
-        nombresPorHash[ti.infoHash().toString()] = ti.name
+        nombresPorHash[ti.infoHash().toString()] = ti.name()
         session.download(ti, dirDescarga)
     }
 
     private fun agregarArchivo(rutaTorrent: String, dirDescarga: File) {
         val ti = TorrentInfo(File(rutaTorrent))
-        nombresPorHash[ti.infoHash().toString()] = ti.name
+        nombresPorHash[ti.infoHash().toString()] = ti.name()
         session.download(ti, dirDescarga)
     }
 
@@ -191,7 +191,7 @@ class TorrentService : Service() {
 
     private fun onTorrentTerminado(h: TorrentHandle) {
         val hash = h.infoHash().toString()
-        val nombre = nombresPorHash[hash] ?: h.name.ifBlank { "torrent" }
+        : val nombre = nombresPorHash[hash] ?: h.name().ifBlank { "torrent" }
         copiarAPublico(h)
         avisoFinal("Completado: $nombre")
         session.remove(h) // ya no hace falta seguir compartiéndolo; quita esta línea si quieres seguir sembrando
@@ -205,7 +205,7 @@ class TorrentService : Service() {
         val ti = h.torrentFile() ?: return
         val base = dirTorrents()
         for (i in 0 until ti.numFiles()) {
-            val rel = ti.files().filePath(i)
+            val rel = ti.files().file(i).path 
             val origen = File(base, rel)
             if (!origen.exists()) continue
             try {
