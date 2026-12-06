@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
@@ -18,11 +19,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.ServiceCompat
-import java.io.File
 
 class RecordingService : Service() {
 
@@ -38,6 +39,7 @@ class RecordingService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoUri: android.net.Uri? = null
+    private var wakeLock: PowerManager.WakeLock? = null // <-- NUEVO
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -47,7 +49,6 @@ class RecordingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Si el botón de la notificación pide detener, paramos el servicio
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
@@ -71,6 +72,14 @@ class RecordingService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         ServiceCompat.startForeground(this, NOTIF_ID, crearNotificacion(), tipos)
 
+        // --- INICIAR WAKELOCK PARA QUE NO SE DUERMA ---
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "BgRecorder::RecordingWakeLock"
+        )
+        wakeLock?.acquire(60 * 60 * 1000L) // Se mantiene despierto hasta 1 hora (o hasta que se detenga)
+
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(resultCode, data)
 
@@ -85,7 +94,6 @@ class RecordingService : Service() {
     private fun iniciarGrabacionReal() {
         val projection = projection ?: return
 
-        // --- GUARDAR EN LA GALERÍA (PELÍCULAS) ---
         val nombreArchivo = "Grabacion_${System.currentTimeMillis()}.mp4"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, nombreArchivo)
@@ -150,10 +158,7 @@ class RecordingService : Service() {
     }
 
     private fun crearNotificacion(): Notification {
-        // Intent para el botón de detener
-        val stopIntent = Intent(this, RecordingService::class.java).apply {
-            action = ACTION_STOP
-        }
+        val stopIntent = Intent(this, RecordingService::class.java).apply { action = ACTION_STOP }
         val pendingIntent = PendingIntent.getService(
             this, 0, stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -164,7 +169,7 @@ class RecordingService : Service() {
             .setContentText("La grabación está activa. Toca Detener para guardar.")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", pendingIntent) // Botón de detener
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", pendingIntent)
             .build()
     }
 
@@ -174,18 +179,20 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
-        // Detener grabación de forma segura
-        try {
-            mediaRecorder?.stop()
-        } catch (e: Exception) {
-            // Si se detiene muy rápido da error, lo ignoramos
-        }
+        try { mediaRecorder?.stop() } catch (e: Exception) {}
         mediaRecorder?.release()
         mediaRecorder = null
         virtualDisplay?.release()
         virtualDisplay = null
         projection?.stop()
         projection = null
+
+        // --- LIBERAR WAKELOCK ---
+        if (wakeLock?.isHeld == true) {
+            wakeLock?.release()
+        }
+        wakeLock = null
+
         super.onDestroy()
     }
 }
