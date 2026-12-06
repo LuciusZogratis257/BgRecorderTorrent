@@ -99,7 +99,7 @@ campoReferer = EditText(this).apply {
     putExtra(RecordingService.EXTRA_URL, url)
     putExtra(RecordingService.EXTRA_REFERER, campoReferer.text.toString().trim())
         }
-        }
+
         ContextCompat.startForegroundService(this, intent)
         Toast.makeText(this, "Grabación iniciada", Toast.LENGTH_SHORT).show()
     }
