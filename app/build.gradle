@@ -15,7 +15,8 @@ android {
         versionName "1.0"
 
         ndk {
-            // Debe coincidir con las ABIs de TODAS las librerías nativas
+            // Cada ABI extra suma decenas de MB (Python + yt-dlp + libtorrent).
+            // arm64-v8a cubre casi todos los teléfonos actuales.
             abiFilters 'arm64-v8a'
         }
     }
@@ -28,6 +29,7 @@ android {
 
     packagingOptions {
         jniLibs {
+            // Obligatorio para yt-dlp: ejecuta binarios empaquetados como .so
             useLegacyPackaging = true
             pickFirsts += ['**/libc++_shared.so']
         }
@@ -47,14 +49,14 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'androidx.activity:activity-ktx:1.8.2'
 
-    // Descarga de streams
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
 
-    // libtorrent4j: wrapper Java + un artefacto nativo por ABI
+    // yt-dlp para Android (extrae el enlace directo)
+    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+    // Solo si luego dejas que yt-dlp mezcle audio+video o convierta (añade mucho peso):
+    // implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
+
     implementation 'org.libtorrent4j:libtorrent4j:2.1.0-35'
     implementation 'org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-35'
-
-    // FFmpeg: cuando lo necesites (ver nota al final)
-    // implementation 'dev.ffmpegkit-maintained:ffmpeg:8.1.7'
 }
