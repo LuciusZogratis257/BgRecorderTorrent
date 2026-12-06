@@ -205,7 +205,7 @@ class TorrentService : Service() {
         val ti = h.torrentFile() ?: return
         val base = dirTorrents()
         for (i in 0 until ti.numFiles()) {
-            val rel = ti.files().filePath(i, 0) 
+            val rel = ti.files().filePath(i, "")
             val origen = File(base, rel)
             if (!origen.exists()) continue
             try {
