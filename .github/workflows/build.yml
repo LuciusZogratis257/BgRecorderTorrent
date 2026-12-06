@@ -17,11 +17,8 @@ jobs:
           java-version: 17
           cache: gradle
 
-      - name: Permiso de gradlew
-        run: chmod +x gradlew
-
       - name: Compilar APK debug
-        run: ./gradlew assembleDebug --stacktrace
+        run: gradle assembleDebug --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
