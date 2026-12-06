@@ -28,7 +28,6 @@ android {
 
     packagingOptions {
         jniLibs {
-            // Extrae los .so al instalar (más fiable con libs JNI)
             useLegacyPackaging = true
             pickFirsts += ['**/libc++_shared.so']
         }
@@ -48,11 +47,14 @@ dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'androidx.activity:activity-ktx:1.8.2'
 
+    // Descarga de streams
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+
     // libtorrent4j: wrapper Java + un artefacto nativo por ABI
     implementation 'org.libtorrent4j:libtorrent4j:2.1.0-35'
     implementation 'org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-35'
-    // implementation 'org.libtorrent4j:libtorrent4j-android-arm:2.1.0-35'   // si quieres 32 bits
-    // implementation 'org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-35' // emulador
 
-    // FFmpeg: ver nota abajo
+    // FFmpeg: cuando lo necesites (ver nota al final)
+    // implementation 'dev.ffmpegkit-maintained:ffmpeg:8.1.7'
 }
