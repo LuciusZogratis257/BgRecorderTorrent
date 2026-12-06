@@ -19,6 +19,7 @@ import com.yausername.youtubedl_android.YoutubeDL
 class MainActivity : AppCompatActivity() {
 
     private lateinit var campoUrl: EditText
+    private lateinit var campoReferer: EditText
 
     // Si deniega notificaciones, la grabación igual funciona (solo no verá la notificación)
     private val notifLauncher = registerForActivityResult(
@@ -31,9 +32,14 @@ class MainActivity : AppCompatActivity() {
         val pad = (16 * resources.displayMetrics.density).toInt()
 
         campoUrl = EditText(this).apply {
-            hint = "URL del stream, video o página (http/https)"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
+    hint = "URL del stream, video o página (http/https)"
+    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+}
+
+campoReferer = EditText(this).apply {
+    hint = "Referer: página principal del sitio (opcional)"
+    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+}
         val btnIniciar = Button(this).apply {
             text = "Iniciar grabación en segundo plano"
             setOnClickListener { alPulsarIniciar() }
@@ -60,6 +66,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             addView(campoUrl)
+            addView(campoReferer)
             addView(btnIniciar)
             addView(btnDetener)
             addView(btnActualizar)
@@ -88,8 +95,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val intent = Intent(this, RecordingService::class.java).apply {
-            action = RecordingService.ACTION_START
-            putExtra(RecordingService.EXTRA_URL, url)
+    action = RecordingService.ACTION_START
+    putExtra(RecordingService.EXTRA_URL, url)
+    putExtra(RecordingService.EXTRA_REFERER, campoReferer.text.toString().trim())
+        }
         }
         ContextCompat.startForegroundService(this, intent)
         Toast.makeText(this, "Grabación iniciada", Toast.LENGTH_SHORT).show()
