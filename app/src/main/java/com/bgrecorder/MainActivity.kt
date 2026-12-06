@@ -14,12 +14,13 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import com.yausername.youtubedl_android.YoutubeDL
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var campoUrl: EditText
 
-    // Si deniega notificaciones, la descarga igual funciona (solo no verá la notificación)
+    // Si deniega notificaciones, la grabación igual funciona (solo no verá la notificación)
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { iniciarDescarga() }
@@ -30,11 +31,11 @@ class MainActivity : AppCompatActivity() {
         val pad = (16 * resources.displayMetrics.density).toInt()
 
         campoUrl = EditText(this).apply {
-            hint = "URL del stream o video (http/https)"
+            hint = "URL del stream, video o página (http/https)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         val btnIniciar = Button(this).apply {
-            text = "Iniciar descarga en segundo plano"
+            text = "Iniciar grabación en segundo plano"
             setOnClickListener { alPulsarIniciar() }
         }
         val btnDetener = Button(this).apply {
@@ -46,8 +47,13 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+        val btnActualizar = Button(this).apply {
+            text = "Actualizar yt-dlp"
+            setOnClickListener { actualizarYtdlp() }
+        }
         val ayuda = TextView(this).apply {
-            text = "Los archivos se guardan en Descargas/BgRecorder."
+            text = "Los archivos se guardan en Descargas/BgRecorder.\n" +
+                    "Si una plataforma deja de funcionar, actualiza yt-dlp."
         }
 
         setContentView(LinearLayout(this).apply {
@@ -56,6 +62,7 @@ class MainActivity : AppCompatActivity() {
             addView(campoUrl)
             addView(btnIniciar)
             addView(btnDetener)
+            addView(btnActualizar)
             addView(ayuda)
         })
 
@@ -85,6 +92,20 @@ class MainActivity : AppCompatActivity() {
             putExtra(RecordingService.EXTRA_URL, url)
         }
         ContextCompat.startForegroundService(this, intent)
-        Toast.makeText(this, "Descarga iniciada", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Grabación iniciada", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun actualizarYtdlp() {
+        Toast.makeText(this, "Actualizando yt-dlp...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val mensaje = try {
+                Ytdl.init(applicationContext)
+                YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                "yt-dlp actualizado"
+            } catch (e: Exception) {
+                "No se pudo actualizar: ${e.message}"
+            }
+            runOnUiThread { Toast.makeText(this, mensaje, Toast.LENGTH_LONG).show() }
+        }.start()
     }
 }
