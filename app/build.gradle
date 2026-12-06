@@ -53,7 +53,7 @@ dependencies {
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
 
     // yt-dlp para Android (extrae el enlace directo)
-    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'
+    implementation 'io.github.junkfood02.youtubedl-android:library:0.17.4'
     // Solo si luego dejas que yt-dlp mezcle audio+video o convierta (añade mucho peso):
     // implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
 
