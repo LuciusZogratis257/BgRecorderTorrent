@@ -21,6 +21,8 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
 import com.arthenica.ffmpegkit.Session
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -49,7 +51,9 @@ class RecordingService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var outputFile: File? = null
-    private var stoppedByUser = false
+
+    @Volatile private var stoppedByUser = false
+    @Volatile private var busy = false
     private var lastNotifUpdate = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -62,6 +66,7 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
+                // Siempre llamar startForeground enseguida
                 startForegroundCompat(buildNotification("Iniciando..."))
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (url.isNullOrBlank()) {
@@ -69,6 +74,7 @@ class RecordingService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                if (busy) return START_NOT_STICKY // ya hay una grabación en curso
                 val referer = intent.getStringExtra(EXTRA_REFERER)
                 val ua = intent.getStringExtra(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_UA
@@ -80,11 +86,53 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startRecording(url: String, referer: String?, ua: String) {
-        if (session != null) return
+    // ---------- Paso 1: resolver el enlace con yt-dlp (en segundo hilo) ----------
 
+    private fun startRecording(pageUrl: String, referer: String?, ua: String) {
+        busy = true
         stoppedByUser = false
         acquireLocks()
+        showText("Buscando enlace con yt-dlp...")
+
+        Thread {
+            val inputs = resolveWithYtdlp(pageUrl, referer, ua)
+            if (stoppedByUser) {
+                finish("Grabación cancelada", ok = true, saved = false)
+                return@Thread
+            }
+            launchFfmpeg(inputs, referer?.takeIf { it.isNotBlank() } ?: pageUrl, ua)
+        }.start()
+    }
+
+    private fun resolveWithYtdlp(pageUrl: String, referer: String?, ua: String): List<String> {
+        return try {
+            Ytdl.init(applicationContext)
+            val req = YoutubeDLRequest(pageUrl).apply {
+                addOption("-g") // solo imprime el/los enlaces directos
+                addOption("-f", "bv*+ba/b")
+                addOption("--no-playlist")
+                addOption("--user-agent", ua)
+                if (!referer.isNullOrBlank()) addOption("--referer", referer)
+            }
+            val out = YoutubeDL.getInstance().execute(req).out
+            val urls = out.lines().map { it.trim() }.filter { it.startsWith("http") }
+            if (urls.isEmpty()) {
+                CrashLogger.write(this, "yt-dlp no devolvió enlaces. Salida:\n${out.takeLast(1500)}")
+                listOf(pageUrl)
+            } else {
+                Log.d(TAG, "yt-dlp devolvió ${urls.size} enlace(s)")
+                urls.take(2) // video + audio por separado, si aplica
+            }
+        } catch (e: Throwable) {
+            CrashLogger.write(this, "yt-dlp falló, uso la URL tal cual:\n${e.message}")
+            listOf(pageUrl)
+        }
+    }
+
+    // ---------- Paso 2: grabar con FFmpeg ----------
+
+    private fun launchFfmpeg(inputs: List<String>, referer: String?, ua: String) {
+        showText("Grabando...")
 
         val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
         dir.mkdirs()
@@ -92,17 +140,24 @@ class RecordingService : Service() {
         val out = File(dir, "rec_$stamp.mp4")
         outputFile = out
 
-        val args = mutableListOf("-y", "-user_agent", ua)
-        if (!referer.isNullOrBlank()) {
-            args += listOf("-headers", "Referer: $referer\r\n")
+        val args = mutableListOf("-y")
+        inputs.forEach { u ->
+            args += listOf("-user_agent", ua)
+            if (!referer.isNullOrBlank()) args += listOf("-headers", "Referer: $referer\r\n")
+            args += listOf(
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-rw_timeout", "15000000",
+                "-i", u
+            )
+        }
+        if (inputs.size == 2) {
+            args += listOf("-map", "0:v:0", "-map", "1:a:0")
         }
         args += listOf(
-            "-reconnect", "1",
-            "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "5",
-            "-rw_timeout", "15000000",
-            "-i", url,
             "-c", "copy",
+            // MP4 fragmentado: si matan la app, el archivo sigue siendo reproducible
             "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
             out.absolutePath
         )
@@ -121,11 +176,12 @@ class RecordingService : Service() {
         stoppedByUser = true
         val s = session
         if (s != null) {
-            FFmpegKit.cancel(s.sessionId)
-        } else {
+            FFmpegKit.cancel(s.sessionId) // cierre limpio; onFinished hace el resto
+        } else if (!busy) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+        // Si está buscando el enlace, el hilo detecta stoppedByUser y cancela solo
     }
 
     private fun onFinished(s: Session) {
@@ -142,16 +198,21 @@ class RecordingService : Service() {
         if (f != null && f.exists() && f.length() > 0) {
             saved = exportToMovies(f)
         }
-
-        releaseLocks()
         session = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        finish(
+            when {
+                ok && saved -> "Grabación guardada en Películas/BgRecorder"
+                ok -> "Grabación detenida"
+                else -> "La grabación terminó con error (ver registro en la app)"
+            },
+            ok, saved
+        )
+    }
 
-        val msg = when {
-            ok && saved -> "Grabación guardada en Películas/BgRecorder"
-            ok -> "Grabación detenida"
-            else -> "La grabación terminó con error (ver registro en la app)"
-        }
+    private fun finish(msg: String, ok: Boolean, saved: Boolean) {
+        releaseLocks()
+        busy = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         val n = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
@@ -160,10 +221,10 @@ class RecordingService : Service() {
             .setAutoCancel(true)
             .build()
         nm.notify(NOTIF_DONE_ID, n)
-
         stopSelf()
     }
 
+    /** Copia el MP4 a Películas/BgRecorder para verlo desde la galería. */
     private fun exportToMovies(src: File): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return try {
@@ -193,6 +254,8 @@ class RecordingService : Service() {
         }
     }
 
+    // ---------- Bloqueos para que no se duerma la CPU ni el Wi-Fi ----------
+
     private fun acquireLocks() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BgRecorder::rec").apply {
@@ -216,6 +279,8 @@ class RecordingService : Service() {
         wakeLock = null
         wifiLock = null
     }
+
+    // ---------- Notificación ----------
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -255,14 +320,18 @@ class RecordingService : Service() {
         }
     }
 
+    private fun showText(text: String) {
+        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+            .notify(NOTIF_ID, buildNotification(text))
+    }
+
     private fun updateNotification(timeMs: Long) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastNotifUpdate < 3000) return
         lastNotifUpdate = now
         val s = timeMs / 1000
         val t = String.format(Locale.US, "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-            .notify(NOTIF_ID, buildNotification("Tiempo grabado: $t"))
+        showText("Tiempo grabado: $t")
     }
 
     override fun onDestroy() {
