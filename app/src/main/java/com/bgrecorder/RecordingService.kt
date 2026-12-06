@@ -19,6 +19,8 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.format.Formatter
 import androidx.core.app.ServiceCompat
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -46,6 +49,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
 class RecordingService : Service() {
 
     companion object {
@@ -55,6 +59,10 @@ class RecordingService : Service() {
         private const val CHANNEL_ID = "DownloadChannel"
         private const val NOTIF_ID = 1
         private const val NOTIF_RESULT_ID = 2
+        private const val YTDL_PROCESS_ID = "bgrec-extract"
+        private val EXTENSIONES_DIRECTAS = listOf(
+            ".m3u8", ".mp4", ".ts", ".webm", ".mkv", ".mp3", ".m4a", ".aac", ".ogg"
+        )
     }
 
     private class Salida(val stream: OutputStream, val nombre: String, val uri: Uri?)
@@ -78,6 +86,11 @@ class RecordingService : Service() {
     private var bytesTotales = 0L
     private var ultimaActualizacion = 0L
 
+    // Datos de la grabación actual (se rellenan al extraer con yt-dlp)
+    @Volatile private var cabeceras: Map<String, String> = emptyMap()
+    @Volatile private var titulo: String? = null
+    @Volatile private var extExtraida: String? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -99,7 +112,7 @@ class RecordingService : Service() {
         )
 
         val url = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
-        if (job?.isActive == true) return START_NOT_STICKY // ya hay una descarga en curso
+        if (job?.isActive == true) return START_NOT_STICKY // ya hay una grabación en curso
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             stopSelf()
             return START_NOT_STICKY
@@ -123,10 +136,59 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
+    // ---------- Extracción con yt-dlp ----------
+
+    private fun esEnlaceDirecto(url: String): Boolean {
+        val ruta = url.substringBefore('?').lowercase(Locale.US)
+        return EXTENSIONES_DIRECTAS.any { ruta.endsWith(it) }
+    }
+
+    // Devuelve la URL directa del stream y guarda cabeceras, título y extensión
+    private fun resolverConYtdlp(pagina: String): String {
+        actualizarNotificacionTexto("Extrayendo enlace...")
+        Ytdl.init(applicationContext)
+
+        val req = YoutubeDLRequest(pagina).apply {
+            addOption("-j")
+            addOption("--no-playlist")
+            addOption("--no-warnings")
+            // Un solo flujo con audio+video: HLS primero (directos), luego progresivo
+            addOption("-f", "best[protocol^=m3u8]/best[protocol=https]/best[protocol=http]/best")
+        }
+        val resp = YoutubeDL.getInstance().execute(req, YTDL_PROCESS_ID, null)
+
+        val linea = resp.out.lineSequence().firstOrNull { it.trimStart().startsWith("{") }
+            ?: throw IOException("yt-dlp no devolvió datos")
+        val json = JSONObject(linea)
+
+        val directa = json.optString("url")
+        if (directa.isBlank()) {
+            throw IOException("El sitio solo ofrece audio y video por separado; formato no soportado")
+        }
+
+        titulo = json.optString("title").takeIf { it.isNotBlank() }
+        extExtraida = json.optString("ext").takeIf { it.length in 2..4 }
+
+        val mapa = mutableMapOf<String, String>()
+        json.optJSONObject("http_headers")?.let { hs ->
+            hs.keys().forEach { k -> mapa[k] = hs.optString(k) }
+        }
+        cabeceras = mapa
+        return directa
+    }
+
     // ---------- Descarga ----------
 
-    private suspend fun descargar(url: String): String {
-        client.newCall(peticion(url)).execute().use { resp ->
+    private suspend fun descargar(entrada: String): String {
+        cabeceras = emptyMap()
+        titulo = null
+        extExtraida = null
+
+        val objetivo = if (esEnlaceDirecto(entrada)) entrada else resolverConYtdlp(entrada)
+        currentCoroutineContext().ensureActive()
+        actualizarNotificacionTexto("Conectando...")
+
+        client.newCall(peticion(objetivo)).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
             val tipo = resp.header("Content-Type").orEmpty().lowercase(Locale.US).substringBefore(';').trim()
             val urlFinal = resp.request.url.toString()
@@ -144,20 +206,26 @@ class RecordingService : Service() {
         val body = resp.body ?: throw IOException("Respuesta vacía")
         val base = url.substringBefore('?').substringAfterLast('/')
         val extUrl = base.substringAfterLast('.', "")
-        val ext = if (extUrl.length in 2..4) extUrl else extensionPorTipo(tipo)
-        val nombreBase = base.substringBeforeLast('.', base).ifBlank { "descarga" }
+        val ext = extExtraida ?: if (extUrl.length in 2..4) extUrl else extensionPorTipo(tipo)
+        val nombreBase = titulo ?: base.substringBeforeLast('.', base).ifBlank { "descarga" }
         val salida = abrirSalida(
             nombreArchivo(nombreBase, ext),
             tipo.ifBlank { "application/octet-stream" }
         )
         try {
             val buf = ByteArray(64 * 1024)
+            var ultimoFlush = SystemClock.elapsedRealtime()
             body.byteStream().use { input ->
                 while (true) {
                     val n = input.read(buf)
                     if (n < 0) break
                     salida.stream.write(buf, 0, n)
                     contar(n)
+                    val ahora = SystemClock.elapsedRealtime()
+                    if (ahora - ultimoFlush > 2000) {
+                        salida.stream.flush()
+                        ultimoFlush = ahora
+                    }
                     currentCoroutineContext().ensureActive()
                 }
             }
@@ -183,7 +251,7 @@ class RecordingService : Service() {
 
         val usaFmp4 = texto.contains("#EXT-X-MAP")
         val salida = abrirSalida(
-            nombreArchivo("stream", if (usaFmp4) "mp4" else "ts"),
+            nombreArchivo(titulo ?: "stream", if (usaFmp4) "mp4" else "ts"),
             if (usaFmp4) "video/mp4" else "video/mp2t"
         )
         try {
@@ -205,6 +273,7 @@ class RecordingService : Service() {
                     if (seq > ultimaSeq) {
                         val datos = descargarBytes(resolver(mediaUrl, uri))
                         salida.stream.write(datos)
+                        salida.stream.flush() // lo grabado queda en disco tras cada segmento
                         contar(datos.size)
                         ultimaSeq = seq
                     }
@@ -269,10 +338,16 @@ class RecordingService : Service() {
 
     // ---------- Red ----------
 
-    private fun peticion(url: String) = Request.Builder()
-        .url(url)
-        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) BgRecorder/1.0")
-        .build()
+    private fun peticion(url: String): Request {
+        val b = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) BgRecorder/1.0")
+        for ((k, v) in cabeceras) {
+            // Si se fija Accept-Encoding a mano, OkHttp deja de descomprimir gzip solo
+            if (!k.equals("Accept-Encoding", ignoreCase = true)) b.header(k, v)
+        }
+        return b.build()
+    }
 
     private fun resolver(base: String, ref: String): String =
         base.toHttpUrl().resolve(ref)?.toString() ?: throw IOException("URL inválida: $ref")
@@ -303,7 +378,7 @@ class RecordingService : Service() {
     // ---------- Archivos ----------
 
     private fun nombreArchivo(base: String, ext: String): String {
-        val limpio = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val limpio = base.take(60).replace(' ', '_').replace(Regex("[^\\p{L}\\p{N}._-]"), "_")
         val sello = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         return "${limpio}_$sello.$ext"
     }
@@ -340,6 +415,7 @@ class RecordingService : Service() {
     }
 
     private fun cerrar(s: Salida) {
+        try { s.stream.flush() } catch (e: Exception) { }
         try { s.stream.close() } catch (e: Exception) { }
         s.uri?.let {
             val v = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
@@ -354,9 +430,14 @@ class RecordingService : Service() {
         val ahora = SystemClock.elapsedRealtime()
         if (ahora - ultimaActualizacion > 2000) {
             ultimaActualizacion = ahora
-            val texto = "Descargado: ${Formatter.formatShortFileSize(this, bytesTotales)}"
-            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notificacion(texto))
+            actualizarNotificacionTexto(
+                "Grabado: ${Formatter.formatShortFileSize(this, bytesTotales)}"
+            )
         }
+    }
+
+    private fun actualizarNotificacionTexto(texto: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notificacion(texto))
     }
 
     private fun notificacion(texto: String): Notification {
@@ -369,7 +450,7 @@ class RecordingService : Service() {
             this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Descargando stream")
+            .setContentTitle("Grabando stream")
             .setContentText(texto)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
@@ -406,6 +487,8 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
+        // Corta la extracción de yt-dlp si seguía en curso y las conexiones abiertas
+        try { YoutubeDL.getInstance().destroyProcessById(YTDL_PROCESS_ID) } catch (e: Exception) { }
         client.dispatcher.cancelAll()
         // Espera breve para que el archivo se cierre y se guarde bien
         runBlocking { withTimeoutOrNull(3000) { job?.cancelAndJoin() } }
