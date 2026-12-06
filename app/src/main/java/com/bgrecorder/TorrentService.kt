@@ -154,7 +154,7 @@ class TorrentService : Service() {
         require(magnet.startsWith("magnet:?")) { "No es un enlace magnet válido" }
         actualizarNotificacion("Resolviendo magnet...")
 
-        val datos = session.fetchMagnet(magnet, TIMEOUT_MAGNET_SEGUNDOS)
+        val datos = session.fetchMagnet(magnet, TIMEOUT_MAGNET_SEGUNDOS, null)
             ?: throw IllegalStateException("No se pudo resolver el magnet (sin peers o expiró el tiempo de espera)")
 
         val ti = TorrentInfo(datos)
@@ -191,7 +191,7 @@ class TorrentService : Service() {
 
     private fun onTorrentTerminado(h: TorrentHandle) {
         val hash = h.infoHash().toString()
-        : val nombre = nombresPorHash[hash] ?: h.name().ifBlank { "torrent" }
+        val nombre = nombresPorHash[hash] ?: h.name.ifBlank { "torrent" }
         copiarAPublico(h)
         avisoFinal("Completado: $nombre")
         session.remove(h) // ya no hace falta seguir compartiéndolo; quita esta línea si quieres seguir sembrando
@@ -205,7 +205,7 @@ class TorrentService : Service() {
         val ti = h.torrentFile() ?: return
         val base = dirTorrents()
         for (i in 0 until ti.numFiles()) {
-            val rel = ti.files().file(i).path 
+            val rel = ti.files().filePath(i, 0) 
             val origen = File(base, rel)
             if (!origen.exists()) continue
             try {
