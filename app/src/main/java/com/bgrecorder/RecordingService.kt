@@ -39,7 +39,7 @@ class RecordingService : Service() {
     private var mediaRecorder: MediaRecorder? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var videoUri: android.net.Uri? = null
-    private var wakeLock: PowerManager.WakeLock? = null // <-- NUEVO
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -72,13 +72,13 @@ class RecordingService : Service() {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         ServiceCompat.startForeground(this, NOTIF_ID, crearNotificacion(), tipos)
 
-        // --- INICIAR WAKELOCK PARA QUE NO SE DUERMA ---
+        // Iniciar WakeLock
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "BgRecorder::RecordingWakeLock"
         )
-        wakeLock?.acquire(60 * 60 * 1000L) // Se mantiene despierto hasta 1 hora (o hasta que se detenga)
+        wakeLock?.acquire(60 * 60 * 1000L)
 
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(resultCode, data)
@@ -187,7 +187,6 @@ class RecordingService : Service() {
         projection?.stop()
         projection = null
 
-        // --- LIBERAR WAKELOCK ---
         if (wakeLock?.isHeld == true) {
             wakeLock?.release()
         }
