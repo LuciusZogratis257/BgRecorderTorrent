@@ -4,22 +4,28 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    
+    <!-- ESTE ES EL PERMISO NUEVO QUE FALTABA -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
     <application
-    android:label="BgRecorderTorrent"
-    android:theme="@style/Theme.AppCompat.Light.NoActionBar">
-    <activity
-        android:name=".MainActivity"
-        android:exported="true">
+        android:label="BgRecorderTorrent"
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
         <service
-    android:name=".RecordingService"
-    android:foregroundServiceType="mediaProjection|microphone"
-    android:exported="false" />
+            android:name=".RecordingService"
+            android:foregroundServiceType="mediaProjection|microphone"
+            android:exported="false" />
     </application>
 </manifest>
