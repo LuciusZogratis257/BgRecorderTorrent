@@ -78,6 +78,11 @@ class RecordingService : Service() {
         val nombreArchivo = "Grabacion_${System.currentTimeMillis()}.mp4"
         archivoGrabacion = File(getExternalFilesDir(null), nombreArchivo)
 
+        // Variables para la resolución
+        var ancho = 0
+        var alto = 0
+        var densidad = 0
+
         mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(this)
         } else {
@@ -93,9 +98,6 @@ class RecordingService : Service() {
 
             val metrics = DisplayMetrics()
             val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-            var ancho = 0
-            var alto = 0
-            var densidad = 0
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bounds = wm.currentWindowMetrics.bounds
@@ -116,14 +118,14 @@ class RecordingService : Service() {
             prepare()
         }
 
-        // --- CORRECCIÓN AQUÍ: se pasan los parámetros de ancho, alto y densidad ---
+        // --- CORRECCIÓN AQUÍ: Orden correcto de los parámetros ---
         virtualDisplay = projection.createVirtualDisplay(
             "GrabacionPantalla",
-            mediaRecorder!!.surface, // El surface del recorder
             ancho,
             alto,
             densidad,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            mediaRecorder!!.surface, // La surface va AQUÍ
             null,
             null
         )
