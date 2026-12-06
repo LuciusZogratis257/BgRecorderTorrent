@@ -35,6 +35,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -63,6 +64,10 @@ class RecordingService : Service() {
         private val EXTENSIONES_DIRECTAS = listOf(
             ".m3u8", ".mp4", ".ts", ".webm", ".mkv", ".mp3", ".m4a", ".aac", ".ogg"
         )
+        const val EXTRA_REFERER = "extra_referer"
+private const val CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
     private class Salida(val stream: OutputStream, val nombre: String, val uri: Uri?)
@@ -74,10 +79,25 @@ class RecordingService : Service() {
         val terminado: Boolean
     )
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    @Volatile private var referer: String? = null
+
+private val client = OkHttpClient.Builder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(30, TimeUnit.SECONDS)
+    .addInterceptor { chain ->
+        val original = chain.request()
+        val b = original.newBuilder()
+        // Solo rellena lo que falte: si yt-dlp ya trajo sus cabeceras, se respetan
+        if (original.header("User-Agent") == null) b.header("User-Agent", CHROME_UA)
+        referer?.let { r ->
+            if (original.header("Referer") == null) b.header("Referer", r)
+            if (original.header("Origin") == null) {
+                r.toHttpUrlOrNull()?.let { b.header("Origin", "${it.scheme}://${it.host}") }
+            }
+        }
+        chain.proceed(b.build())
+    }
+    .build()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
@@ -112,6 +132,7 @@ class RecordingService : Service() {
         )
 
         val url = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
+        referer = intent.getStringExtra(EXTRA_REFERER)?.trim()?.takeIf { it.startsWith("http") }
         if (job?.isActive == true) return START_NOT_STICKY // ya hay una grabación en curso
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             stopSelf()
