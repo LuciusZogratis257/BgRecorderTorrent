@@ -97,7 +97,7 @@ class RecordingService : Service() {
         Thread {
             val inputs = resolveWithYtdlp(pageUrl, referer, ua)
             if (stoppedByUser) {
-                finish("Grabación cancelada", ok = true, saved = false)
+                finish("Grabación cancelada")
                 return@Thread
             }
             launchFfmpeg(inputs, referer?.takeIf { it.isNotBlank() } ?: pageUrl, ua)
@@ -157,6 +157,8 @@ class RecordingService : Service() {
         }
         args += listOf(
             "-c", "copy",
+            // Corrige el audio AAC (ADTS) del stream para que MP4 lo acepte
+            "-bsf:a", "aac_adtstoasc",
             // MP4 fragmentado: si matan la app, el archivo sigue siendo reproducible
             "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
             out.absolutePath
@@ -204,12 +206,11 @@ class RecordingService : Service() {
                 ok && saved -> "Grabación guardada en Películas/BgRecorder"
                 ok -> "Grabación detenida"
                 else -> "La grabación terminó con error (ver registro en la app)"
-            },
-            ok, saved
+            }
         )
     }
 
-    private fun finish(msg: String, ok: Boolean, saved: Boolean) {
+    private fun finish(msg: String) {
         releaseLocks()
         busy = false
         stopForeground(STOP_FOREGROUND_REMOVE)
