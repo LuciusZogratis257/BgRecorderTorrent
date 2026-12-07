@@ -44,6 +44,10 @@ class BrowserActivity : AppCompatActivity() {
     @Volatile private var paginaActual: String = ""
     private var pendiente: Found? = null
 
+    // Nombres que indican un trocito del stream, no el video completo
+    private val regexFragmento =
+        Regex("(^|[_\\-.])(part|seg|segment|chunk|frag|fragment|init)")
+
     private val notifLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
@@ -173,11 +177,28 @@ class BrowserActivity : AppCompatActivity() {
 
     // ---------- Detección de enlaces de video ----------
 
+    private fun rutaSinQuery(url: String): String =
+        url.substringBefore('?').substringBefore('#').lowercase()
+
+    /** Lista de reproducción (.m3u8 / .mpd): es lo que conviene grabar. */
+    private fun esLista(url: String): Boolean {
+        val p = rutaSinQuery(url)
+        return p.endsWith(".m3u8") || p.endsWith(".mpd")
+    }
+
+    /** Trocito de un stream (part, seg, chunk...): no sirve solo. */
+    private fun esFragmento(url: String): Boolean {
+        val nombre = (Uri.parse(url).lastPathSegment ?: "").lowercase()
+        return regexFragmento.containsMatchIn(nombre)
+    }
+
     private fun pareceMedia(url: String): Boolean {
         if (!url.startsWith("http")) return false
-        val p = url.substringBefore('?').substringBefore('#').lowercase()
-        return p.endsWith(".m3u8") || p.endsWith(".mpd") || p.endsWith(".mp4") ||
-            p.endsWith(".webm") || p.endsWith(".flv") || p.endsWith(".m4v")
+        if (esLista(url)) return true
+        val p = rutaSinQuery(url)
+        val esArchivo = p.endsWith(".mp4") || p.endsWith(".webm") ||
+            p.endsWith(".flv") || p.endsWith(".m4v")
+        return esArchivo && !esFragmento(url)
     }
 
     // Se ejecuta en un hilo de fondo
@@ -186,12 +207,20 @@ class BrowserActivity : AppCompatActivity() {
         val url = r.url.toString()
         if (!pareceMedia(url)) return
         synchronized(encontrados) {
-            if (encontrados.containsKey(url) || encontrados.size >= 60) return
+            // Las listas se identifican sin el token; se guarda la más reciente
+            val clave = if (esLista(url)) url.substringBefore('?') else url
+            if (!esLista(url) && encontrados.containsKey(clave)) return
+            if (!encontrados.containsKey(clave) && encontrados.size >= 80) {
+                val viejo = encontrados.entries
+                    .firstOrNull { !esLista(it.value.url) }?.key ?: return
+                encontrados.remove(viejo)
+            }
             val h = r.requestHeaders ?: emptyMap()
             val pagina = paginaActual
             val ref = h["Referer"] ?: h["referer"] ?: pagina.ifBlank { null }
             val origin = h["Origin"] ?: h["origin"] ?: origenDe(pagina)
-            encontrados[url] = Found(url, pagina, ref, origin)
+            encontrados.remove(clave) // lo mueve al final = más reciente
+            encontrados[clave] = Found(url, pagina, ref, origin)
         }
         runOnUiThread { actualizarContador() }
     }
@@ -211,14 +240,15 @@ class BrowserActivity : AppCompatActivity() {
 
     private fun etiqueta(url: String): String {
         val u = Uri.parse(url)
-        val tipo = url.substringBefore('?').substringAfterLast('.').lowercase()
+        val tipo = rutaSinQuery(url).substringAfterLast('.')
         val fin = (u.lastPathSegment ?: "").takeLast(40)
-        return "[$tipo] ${u.host.orEmpty()}\n…$fin"
+        val marca = if (esLista(url)) "[LISTA $tipo]" else "[$tipo]"
+        return "$marca ${u.host.orEmpty()}\n…$fin"
     }
 
     private fun mostrarEnlaces() {
-        val lista = synchronized(encontrados) { encontrados.values.toList() }.asReversed()
-        if (lista.isEmpty()) {
+        val todos = synchronized(encontrados) { encontrados.values.toList() }.asReversed()
+        if (todos.isEmpty()) {
             Toast.makeText(
                 this,
                 "Aún no se detectó ningún enlace. Reproduce el video en la página.",
@@ -226,6 +256,8 @@ class BrowserActivity : AppCompatActivity() {
             ).show()
             return
         }
+        // Primero las listas (.m3u8 / .mpd), luego el resto; lo más reciente arriba
+        val lista = todos.filter { esLista(it.url) } + todos.filter { !esLista(it.url) }
         AlertDialog.Builder(this)
             .setTitle("Elige el enlace a grabar")
             .setItems(lista.map { etiqueta(it.url) }.toTypedArray()) { _, i ->
