@@ -36,6 +36,9 @@ class RecordingService : Service() {
         const val EXTRA_URL = "url"
         const val EXTRA_REFERER = "referer"
         const val EXTRA_USER_AGENT = "user_agent"
+        const val EXTRA_ORIGIN = "origin"
+        const val EXTRA_COOKIES = "cookies"
+        const val EXTRA_DIRECT = "direct"
 
         private const val TAG = "RecordingService"
         private const val CHANNEL_ID = "recording"
@@ -45,6 +48,14 @@ class RecordingService : Service() {
         const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+        /** True si el enlace ya apunta a un archivo/lista de video (no hace falta yt-dlp). */
+        fun looksLikeMedia(url: String): Boolean {
+            val p = url.substringBefore('?').substringBefore('#').lowercase()
+            return p.endsWith(".m3u8") || p.endsWith(".mpd") || p.endsWith(".mp4") ||
+                p.endsWith(".webm") || p.endsWith(".flv") || p.endsWith(".m4v") ||
+                p.endsWith(".mov") || p.endsWith(".mkv") || p.endsWith(".ts")
+        }
     }
 
     private var session: FFmpegSession? = null
@@ -76,9 +87,12 @@ class RecordingService : Service() {
                 }
                 if (busy) return START_NOT_STICKY // ya hay una grabación en curso
                 val referer = intent.getStringExtra(EXTRA_REFERER)
+                val origin = intent.getStringExtra(EXTRA_ORIGIN)
+                val cookies = intent.getStringExtra(EXTRA_COOKIES)
                 val ua = intent.getStringExtra(EXTRA_USER_AGENT)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_UA
-                startRecording(url, referer, ua)
+                val direct = intent.getBooleanExtra(EXTRA_DIRECT, false) || looksLikeMedia(url)
+                startRecording(url, referer, origin, cookies, ua, direct)
             }
             ACTION_STOP -> stopRecording()
             else -> stopSelf()
@@ -86,25 +100,35 @@ class RecordingService : Service() {
         return START_NOT_STICKY
     }
 
-    // ---------- Paso 1: resolver el enlace con yt-dlp (en segundo hilo) ----------
+    // ---------- Paso 1: obtener el enlace (directo, o con yt-dlp) ----------
 
-    private fun startRecording(pageUrl: String, referer: String?, ua: String) {
+    private fun startRecording(
+        url: String, referer: String?, origin: String?,
+        cookies: String?, ua: String, direct: Boolean
+    ) {
         busy = true
         stoppedByUser = false
         acquireLocks()
-        showText("Buscando enlace con yt-dlp...")
+        showText(if (direct) "Conectando..." else "Buscando enlace con yt-dlp...")
 
         Thread {
-            val inputs = resolveWithYtdlp(pageUrl, referer, ua)
+            val inputs = if (direct) listOf(url) else resolveWithYtdlp(url, referer, cookies, ua)
             if (stoppedByUser) {
                 finish("Grabación cancelada")
                 return@Thread
             }
-            launchFfmpeg(inputs, referer?.takeIf { it.isNotBlank() } ?: pageUrl, ua)
+            if (inputs.isEmpty()) {
+                finish("No se pudo obtener el enlace. Prueba con el navegador interno.")
+                return@Thread
+            }
+            val ref = referer?.takeIf { it.isNotBlank() } ?: if (direct) null else url
+            launchFfmpeg(inputs, buildHeaders(ref, origin, cookies), ua)
         }.start()
     }
 
-    private fun resolveWithYtdlp(pageUrl: String, referer: String?, ua: String): List<String> {
+    private fun resolveWithYtdlp(
+        pageUrl: String, referer: String?, cookies: String?, ua: String
+    ): List<String> {
         return try {
             Ytdl.init(applicationContext)
             val req = YoutubeDLRequest(pageUrl).apply {
@@ -113,25 +137,31 @@ class RecordingService : Service() {
                 addOption("--no-playlist")
                 addOption("--user-agent", ua)
                 if (!referer.isNullOrBlank()) addOption("--referer", referer)
+                if (!cookies.isNullOrBlank()) addOption("--add-header", "Cookie:$cookies")
             }
             val out = YoutubeDL.getInstance().execute(req).out
             val urls = out.lines().map { it.trim() }.filter { it.startsWith("http") }
             if (urls.isEmpty()) {
                 CrashLogger.write(this, "yt-dlp no devolvió enlaces. Salida:\n${out.takeLast(1500)}")
-                listOf(pageUrl)
-            } else {
-                Log.d(TAG, "yt-dlp devolvió ${urls.size} enlace(s)")
-                urls.take(2) // video + audio por separado, si aplica
             }
+            urls.take(2) // video + audio por separado, si aplica
         } catch (e: Throwable) {
-            CrashLogger.write(this, "yt-dlp falló, uso la URL tal cual:\n${e.message}")
-            listOf(pageUrl)
+            CrashLogger.write(this, "yt-dlp falló:\n${e.message}")
+            emptyList()
         }
+    }
+
+    private fun buildHeaders(referer: String?, origin: String?, cookies: String?): String {
+        val sb = StringBuilder()
+        if (!referer.isNullOrBlank()) sb.append("Referer: ").append(referer).append("\r\n")
+        if (!origin.isNullOrBlank()) sb.append("Origin: ").append(origin).append("\r\n")
+        if (!cookies.isNullOrBlank()) sb.append("Cookie: ").append(cookies).append("\r\n")
+        return sb.toString()
     }
 
     // ---------- Paso 2: grabar con FFmpeg a .ts (resistente a cortes) ----------
 
-    private fun launchFfmpeg(inputs: List<String>, referer: String?, ua: String) {
+    private fun launchFfmpeg(inputs: List<String>, headers: String, ua: String) {
         showText("Grabando...")
 
         val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
@@ -143,7 +173,7 @@ class RecordingService : Service() {
         val args = mutableListOf("-y")
         inputs.forEach { u ->
             args += listOf("-user_agent", ua)
-            if (!referer.isNullOrBlank()) args += listOf("-headers", "Referer: $referer\r\n")
+            if (headers.isNotEmpty()) args += listOf("-headers", headers)
             args += listOf(
                 "-reconnect", "1",
                 "-reconnect_streamed", "1",
@@ -200,6 +230,13 @@ class RecordingService : Service() {
 
     // ---------- Paso 3: convertir .ts a MP4 normal y guardarlo en la galería ----------
 
+    private fun remux(ts: File, mp4: File, withBsf: Boolean): Session {
+        val a = mutableListOf("-y", "-i", ts.absolutePath, "-c", "copy")
+        if (withBsf) a += listOf("-bsf:a", "aac_adtstoasc")
+        a += listOf("-movflags", "+faststart", mp4.absolutePath)
+        return FFmpegKit.executeWithArguments(a.toTypedArray())
+    }
+
     private fun postProcess(ts: File?, ok: Boolean) {
         if (ts == null || !ts.exists() || ts.length() == 0L) {
             finish(
@@ -211,16 +248,13 @@ class RecordingService : Service() {
 
         showText("Convirtiendo a MP4...")
         val mp4 = File(ts.parentFile, ts.nameWithoutExtension + ".mp4")
-        val res = FFmpegKit.executeWithArguments(
-            arrayOf(
-                "-y",
-                "-i", ts.absolutePath,
-                "-c", "copy",
-                "-bsf:a", "aac_adtstoasc",
-                "-movflags", "+faststart",
-                mp4.absolutePath
-            )
-        )
+
+        var res = remux(ts, mp4, withBsf = true)
+        if (!ReturnCode.isSuccess(res.returnCode)) {
+            mp4.delete()
+            // Si el audio no es AAC, el filtro falla: se reintenta sin él
+            res = remux(ts, mp4, withBsf = false)
+        }
         val remuxOk = ReturnCode.isSuccess(res.returnCode) && mp4.exists() && mp4.length() > 0
 
         val saved: Boolean
