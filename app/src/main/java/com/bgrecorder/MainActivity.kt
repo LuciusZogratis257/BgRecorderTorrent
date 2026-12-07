@@ -70,6 +70,15 @@ class MainActivity : AppCompatActivity() {
             text = "Permitir en segundo plano (batería)"
             setOnClickListener { pedirIgnorarBateria() }
         }
+        val btnNavegador = Button(this).apply {
+            text = "Abrir navegador (detectar enlaces)"
+            setOnClickListener {
+                startActivity(
+                    Intent(this@MainActivity, BrowserActivity::class.java)
+                        .putExtra("url", campoUrl.text.toString().trim())
+                )
+            }
+                }
         val btnActualizar = Button(this).apply {
             text = "Actualizar yt-dlp"
             setOnClickListener { actualizarYtdlp() }
@@ -112,6 +121,7 @@ class MainActivity : AppCompatActivity() {
             addView(campoUrl)
             addView(campoReferer)
             addView(btnIniciar)
+            addView(btnNavegador)
             addView(btnDetener)
             addView(btnBateria)
             addView(btnActualizar)
