@@ -30,7 +30,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.OkHttpClient
+import okhttp3.Request
 
 class RecordingService : Service() {
 
@@ -67,6 +70,15 @@ class RecordingService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var outputFile: File? = null
+
+    /** Servidor local que sirve la lista Mouflon ya reescrita, si hace falta. */
+    @Volatile private var proxy: LivePlaylistProxy? = null
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .build()
 
     private val handler = Handler(Looper.getMainLooper())
     private val finalizing = AtomicBoolean(false)
@@ -166,8 +178,42 @@ class RecordingService : Service() {
                 return@Thread
             }
             val ref = referer?.takeIf { it.isNotBlank() } ?: if (direct) null else url
-            launchFfmpeg(inputs, buildHeaders(ref, origin, cookies), ua)
+            // Las listas Mouflon (doppiocdn y similares) se sirven reescritas desde aquí
+            val reales = inputs.map { proxiarSiMouflon(it, ref, ua) }
+            if (myGen != gen) return@Thread
+            launchFfmpeg(reales, buildHeaders(ref, origin, cookies), ua)
         }.start()
+    }
+
+    /**
+     * Si la lista usa marcadores falsos "media.mp4" con las direcciones reales en
+     * #EXT-X-MOUFLON:URI, arranca el proxy local y devuelve su URL. Si no, devuelve
+     * el enlace tal cual.
+     */
+    private fun proxiarSiMouflon(u: String, referer: String?, ua: String): String {
+        if (!u.contains(".m3u8", true)) return u
+        val texto = try {
+            val req = Request.Builder()
+                .url(u)
+                .header("User-Agent", ua)
+                .header("Referer", referer ?: u)
+                .header("Cache-Control", "no-cache")
+                .build()
+            http.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+        } catch (e: Throwable) {
+            Log.d(TAG, "No se pudo leer la lista: ${e.message}")
+            null
+        }
+        if (texto == null || !MouflonFix.esMouflon(texto)) return u
+
+        synchronized(this) {
+            try { proxy?.parar() } catch (_: Throwable) {}
+            val p = LivePlaylistProxy(u, referer)
+            p.arrancar()
+            proxy = p
+            Log.d(TAG, "Lista Mouflon detectada, usando proxy local en ${p.urlLocal}")
+            return p.urlLocal
+        }
     }
 
     private fun resolveWithYtdlp(
@@ -351,6 +397,8 @@ class RecordingService : Service() {
 
     private fun finish(msg: String) {
         busy = false
+        try { proxy?.parar() } catch (_: Throwable) {}
+        proxy = null
         handler.removeCallbacks(ticker)
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -464,13 +512,16 @@ class RecordingService : Service() {
     private fun showText(text: String) {
         if (!busy) return // evita que reaparezca la notificación tras terminar
         currentText = text
-        (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+        (getSystemS
+         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .notify(NOTIF_ID, buildNotification(text))
     }
 
     override fun onDestroy() {
+        try { proxy?.parar() } catch (_: Throwable) {}
+        proxy = null
         handler.removeCallbacksAndMessages(null)
         releaseLocks()
         super.onDestroy()
     }
-}
+         }
