@@ -185,33 +185,47 @@ class RecordingService : Service() {
         }.start()
     }
 
-    /**
-     * Si la lista usa marcadores falsos "media.mp4" con las direcciones reales en
-     * #EXT-X-MOUFLON:URI, arranca el proxy local y devuelve su URL. Si no, devuelve
-     * el enlace tal cual.
-     */
+    /** Quita los parámetros de recarga bloqueante, que congelados dan 400. */
+    private fun sinRecarga(url: String): String {
+        val i = url.indexOf('?')
+        if (i < 0) return url
+        val quedan = url.substring(i + 1).split('&').filter { !it.startsWith("_HLS_") }
+        return if (quedan.isEmpty()) url.substring(0, i)
+        else url.substring(0, i) + "?" + quedan.joinToString("&")
+    }
+
     private fun proxiarSiMouflon(u: String, referer: String?, ua: String): String {
         if (!u.contains(".m3u8", true)) return u
-        val texto = try {
+        val limpia = sinRecarga(u)
+        var texto: String? = null
+        var estado = -1
+        try {
             val req = Request.Builder()
-                .url(u)
+                .url(limpia)
                 .header("User-Agent", ua)
-                .header("Referer", referer ?: u)
+                .header("Referer", referer ?: limpia)
                 .header("Cache-Control", "no-cache")
                 .build()
-            http.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+            http.newCall(req).execute().use { r ->
+                estado = r.code
+                if (r.isSuccessful) texto = r.body?.string()
+            }
         } catch (e: Throwable) {
-            Log.d(TAG, "No se pudo leer la lista: ${e.message}")
-            null
+            CrashLogger.write(this, "Lista inaccesible: ${e.message}\n$limpia")
         }
-        if (texto == null || !MouflonFix.esMouflon(texto)) return u
 
+        val t = texto
+        // Lista normal: se deja como está
+        if (t != null && !MouflonFix.esMouflon(t)) return limpia
+        // Sin lectura y sin pinta de doppiocdn: no hay nada que reescribir
+        if (t == null && !limpia.contains("doppiocdn")) return limpia
+
+        CrashLogger.write(this, "Proxy de lista (HTTP $estado)\n$limpia")
         synchronized(this) {
             try { proxy?.parar() } catch (_: Throwable) {}
-            val p = LivePlaylistProxy(u, referer)
+            val p = LivePlaylistProxy(limpia, referer)
             p.arrancar()
             proxy = p
-            Log.d(TAG, "Lista Mouflon detectada, usando proxy local en ${p.urlLocal}")
             return p.urlLocal
         }
     }
@@ -481,46 +495,46 @@ class RecordingService : Service() {
         }
     }
 
-    private fun buildNotification(text: String): Notification {
-        val stopPi = PendingIntent.getService(
-            this, 0,
-            Intent(this, RecordingService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val openPi = packageManager.getLaunchIntentForPackage(packageName)?.let {
-            PendingIntent.getActivity(this, 1, it, PendingIntent.FLAG_IMMUTABLE)
-        }
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("Grabando...")
-            .setContentText(text)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setContentIntent(openPi)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stopPi)
-            .build()
+private fun buildNotification(text: String): Notification {
+    val stopPi = PendingIntent.getService(
+        this, 0,
+        Intent(this, RecordingService::class.java).setAction(ACTION_STOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+    val openPi = packageManager.getLaunchIntentForPackage(packageName)?.let {
+        PendingIntent.getActivity(this, 1, it, PendingIntent.FLAG_IMMUTABLE)
     }
+    return NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.ic_media_play)
+        .setContentTitle("Grabando...")
+        .setContentText(text)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(openPi)
+        .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Detener", stopPi)
+        .build()
+}
 
-    private fun startForegroundCompat(n: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, n)
-        }
+private fun startForegroundCompat(n: Notification) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+    } else {
+        startForeground(NOTIF_ID, n)
     }
+}
 
-    private fun showText(text: String) {
-        if (!busy) return // evita que reaparezca la notificación tras terminar
-        currentText = text
-         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
-            .notify(NOTIF_ID, buildNotification(text))
-    }
+private fun showText(text: String) {
+    if (!busy) return // evita que reaparezca la notificación tras terminar
+    currentText = text
+     (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+        .notify(NOTIF_ID, buildNotification(text))
+}
 
-    override fun onDestroy() {
-        try { proxy?.parar() } catch (_: Throwable) {}
-        proxy = null
-        handler.removeCallbacksAndMessages(null)
-        releaseLocks()
-        super.onDestroy()
-    }
-         }
+override fun onDestroy() {
+    try { proxy?.parar() } catch (_: Throwable) {}
+    proxy = null
+    handler.removeCallbacksAndMessages(null)
+    releaseLocks()
+    super.onDestroy()
+}
+}
