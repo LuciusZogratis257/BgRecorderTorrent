@@ -512,7 +512,6 @@ class RecordingService : Service() {
     private fun showText(text: String) {
         if (!busy) return // evita que reaparezca la notificación tras terminar
         currentText = text
-        (getSystemS
          (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .notify(NOTIF_ID, buildNotification(text))
     }
