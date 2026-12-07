@@ -20,6 +20,7 @@ object MouflonFix {
      */
     fun reescribir(original: String, urlLista: String, urlLocal: String, proxiar: Boolean): String {
         val lineas = original.lines()
+        val esMaster = original.contains("#EXT-X-STREAM-INF")
 
         // 1. Direcciones reales de segmentos COMPLETOS, en orden (las _part se descartan).
         val reales = ArrayList<String>()
@@ -31,13 +32,15 @@ object MouflonFix {
             val abs = absoluta(u, urlLista)
             reales.add(if (proxiar) aTravesDe(abs, urlLocal) else abs)
         }
-        if (reales.isEmpty()) return original
+        // NOTA: se ha eliminado el antiguo "if (reales.isEmpty()) return original"
+        // porque impedía reescribir los masters, que no tienen segmentos.
 
         // 2. Reconstrucción, en dos fases para no desalinear nada.
         val salida = StringBuilder()
         var extinf: String? = null
         var esperandoVariante = false
         var idx = 0
+        var variantes = 0
 
         for (l in lineas) {
             val t = l.trim()
@@ -61,6 +64,7 @@ object MouflonFix {
                     salida.append(urlLocal).append("?v=")
                         .append(Uri.encode(absoluta(t, urlLista))).append('\n')
                     esperandoVariante = false
+                    variantes++
                 }
                 else -> {
                     if (idx < reales.size) {
@@ -73,7 +77,8 @@ object MouflonFix {
             }
         }
 
-        return if (idx == 0 && !esperandoVariante) original else salida.toString()
+        if (idx == 0 && variantes == 0) return original
+        return salida.toString()
     }
 
     private fun aTravesDe(url: String, urlLocal: String) =
