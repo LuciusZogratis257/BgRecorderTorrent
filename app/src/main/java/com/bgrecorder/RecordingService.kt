@@ -11,11 +11,14 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
@@ -27,6 +30,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RecordingService : Service() {
 
@@ -44,6 +48,7 @@ class RecordingService : Service() {
         private const val CHANNEL_ID = "recording"
         private const val NOTIF_ID = 1001
         private const val NOTIF_DONE_ID = 1002
+        private const val NO_DATA_TIMEOUT_MS = 45_000L
 
         const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 " +
@@ -58,14 +63,40 @@ class RecordingService : Service() {
         }
     }
 
-    private var session: FFmpegSession? = null
+    @Volatile private var session: FFmpegSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var outputFile: File? = null
 
+    private val handler = Handler(Looper.getMainLooper())
+    private val finalizing = AtomicBoolean(false)
+
     @Volatile private var stoppedByUser = false
+    @Volatile private var noDataAbort = false
     @Volatile private var busy = false
-    private var lastNotifUpdate = 0L
+    @Volatile private var gen = 0
+    @Volatile private var currentText = "Iniciando..."
+    @Volatile private var lastTimeMs = 0L
+    private var recStart = 0L
+
+    // Actualiza la notificación con tiempo y MB reales del archivo
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!busy || session == null) return
+            val len = outputFile?.length() ?: 0L
+            val elapsed = SystemClock.elapsedRealtime() - recStart
+            if (len == 0L && elapsed > NO_DATA_TIMEOUT_MS && !stoppedByUser) {
+                noDataAbort = true
+                stopRecording()
+                return
+            }
+            val mb = len / 1048576.0
+            val s = lastTimeMs / 1000
+            val t = String.format(Locale.US, "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+            showText(String.format(Locale.US, "Grabando %s · %.1f MB", t, mb))
+            handler.postDelayed(this, 3000)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -77,15 +108,23 @@ class RecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                // Siempre llamar startForeground enseguida
-                startForegroundCompat(buildNotification("Iniciando..."))
+                // Siempre llamar startForeground enseguida, conservando el texto actual
+                startForegroundCompat(buildNotification(currentText))
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (url.isNullOrBlank()) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    if (!busy) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                     return START_NOT_STICKY
                 }
-                if (busy) return START_NOT_STICKY // ya hay una grabación en curso
+                if (busy) {
+                    Toast.makeText(
+                        this, "Ya hay una grabación en curso. Toca Detener primero.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return START_NOT_STICKY
+                }
                 val referer = intent.getStringExtra(EXTRA_REFERER)
                 val origin = intent.getStringExtra(EXTRA_ORIGIN)
                 val cookies = intent.getStringExtra(EXTRA_COOKIES)
@@ -108,11 +147,16 @@ class RecordingService : Service() {
     ) {
         busy = true
         stoppedByUser = false
+        noDataAbort = false
+        finalizing.set(false)
+        lastTimeMs = 0L
+        val myGen = ++gen
         acquireLocks()
         showText(if (direct) "Conectando..." else "Buscando enlace con yt-dlp...")
 
         Thread {
             val inputs = if (direct) listOf(url) else resolveWithYtdlp(url, referer, cookies, ua)
+            if (myGen != gen) return@Thread // esta grabación ya fue cancelada
             if (stoppedByUser) {
                 finish("Grabación cancelada")
                 return@Thread
@@ -162,7 +206,7 @@ class RecordingService : Service() {
     // ---------- Paso 2: grabar con FFmpeg a .ts (resistente a cortes) ----------
 
     private fun launchFfmpeg(inputs: List<String>, headers: String, ua: String) {
-        showText("Grabando...")
+        showText("Conectando con el stream...")
 
         val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
         dir.mkdirs()
@@ -193,27 +237,48 @@ class RecordingService : Service() {
 
         Log.d(TAG, "ffmpeg ${args.joinToString(" ")}")
 
+        recStart = SystemClock.elapsedRealtime()
         session = FFmpegKit.executeWithArgumentsAsync(
             args.toTypedArray(),
             { s -> onFinished(s) },
             { log -> Log.d("FFmpeg", log.message) },
-            { stats -> updateNotification(stats.time.toLong()) }
+            { stats -> lastTimeMs = stats.time.toLong() }
         )
+        handler.post(ticker)
     }
 
     private fun stopRecording() {
         stoppedByUser = true
         val s = session
         if (s != null) {
-            FFmpegKit.cancel(s.sessionId) // onFinished hace el resto
-        } else if (!busy) {
+            showText("Deteniendo...")
+            FFmpegKit.cancel(s.sessionId)
+            // Si FFmpeg no responde en 6 s, se fuerza el cierre
+            handler.postDelayed({ if (busy && session != null) forceStop() }, 6000)
+        } else if (busy) {
+            showText("Cancelando...")
+            handler.postDelayed({
+                if (busy && session == null) {
+                    gen++
+                    finish("Grabación cancelada")
+                }
+            }, 8000)
+        } else {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
-        // Si está buscando el enlace, el hilo detecta stoppedByUser y cancela solo
+    }
+
+    private fun forceStop() {
+        try { FFmpegKit.cancel() } catch (_: Throwable) {}
+        if (!finalizing.compareAndSet(false, true)) return
+        session = null
+        val ts = outputFile
+        Thread { postProcess(ts, true) }.start()
     }
 
     private fun onFinished(s: Session) {
+        if (!finalizing.compareAndSet(false, true)) return
         val rc = s.returnCode
         val ok = stoppedByUser || ReturnCode.isSuccess(rc) || ReturnCode.isCancel(rc)
 
@@ -239,9 +304,13 @@ class RecordingService : Service() {
 
     private fun postProcess(ts: File?, ok: Boolean) {
         if (ts == null || !ts.exists() || ts.length() == 0L) {
+            ts?.delete()
             finish(
-                if (ok) "Grabación detenida (no se guardaron datos)"
-                else "La grabación terminó con error (ver registro en la app)"
+                when {
+                    noDataAbort -> "Ese enlace no envió datos en 45 s. Prueba con otro."
+                    ok -> "Grabación detenida (no se guardaron datos)"
+                    else -> "La grabación terminó con error (ver registro en la app)"
+                }
             )
             return
         }
@@ -281,8 +350,9 @@ class RecordingService : Service() {
     }
 
     private fun finish(msg: String) {
-        releaseLocks()
         busy = false
+        handler.removeCallbacks(ticker)
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         val n = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -392,20 +462,14 @@ class RecordingService : Service() {
     }
 
     private fun showText(text: String) {
+        if (!busy) return // evita que reaparezca la notificación tras terminar
+        currentText = text
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
             .notify(NOTIF_ID, buildNotification(text))
     }
 
-    private fun updateNotification(timeMs: Long) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastNotifUpdate < 3000) return
-        lastNotifUpdate = now
-        val s = timeMs / 1000
-        val t = String.format(Locale.US, "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
-        showText("Tiempo grabado: $t")
-    }
-
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         releaseLocks()
         super.onDestroy()
     }
