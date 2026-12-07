@@ -29,7 +29,10 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
-
+                <activity
+            android:name=".BrowserActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <service
             android:name=".RecordingService"
             android:foregroundServiceType="dataSync"
